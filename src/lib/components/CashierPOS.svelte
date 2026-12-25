@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { invoiceNumber } from '../invoice.js';
+	import { liveQuery } from 'dexie';
 	import { onMount } from 'svelte';
 	import { db } from '../db/index.js';
 	import { authState } from '../stores/auth.svelte.js';
@@ -247,6 +249,16 @@
 		isPaymentModalOpen = true;
 	}
 
+	let invoiceZone = $state<string | null | undefined>(authState.branch?.timezone);
+	$effect(() => {
+		const id = authState.branch?.id;
+		if (!id) return;
+		const subscription = liveQuery(() => db.branches.get(id)).subscribe(branch => {
+			if (branch) invoiceZone = branch.timezone;
+		});
+		return () => subscription.unsubscribe();
+	});
+
 	let processing = $state(false);
 
 	async function processTransaction() {
@@ -268,10 +280,7 @@
 		}
 
 		const now = new Date();
-		const dateCode = now.toISOString().slice(0, 10).replace(/-/g, '');
-		const branchCode = authState.branch?.code || '-';
-		const timeCode = now.toISOString().slice(11, 23).replace(/[:.]/g, '');
-		const invoiceNo = `INV/${dateCode}/${branchCode}/${timeCode}`;
+		const invoiceNo = invoiceNumber(now, authState.branch?.code || '-', invoiceZone);
 
 		const txId = 'tx-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7);
 
