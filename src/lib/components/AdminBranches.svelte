@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { branchZones } from '../invoice.js';
 	import { onMount } from 'svelte';
 	import { db } from '../db/index.js';
 	import { authState } from '../stores/auth.svelte.js';
@@ -30,6 +31,7 @@
 	let formCode = $state<string>('');
 	let formName = $state<string>('');
 	let formAddress = $state<string>('');
+	let formZone = $state('');
 	let formPhone = $state<string>('');
 	let formError = $state<string | null>(null);
 
@@ -65,6 +67,7 @@
 		formCode = '';
 		formName = '';
 		formAddress = '';
+		formZone = '';
 		formPhone = '';
 		formError = null;
 		isModalOpen = true;
@@ -76,6 +79,7 @@
 		formCode = branch.code;
 		formName = branch.name;
 		formAddress = branch.address || '';
+		formZone = branch.timezone || '';
 		formPhone = branch.phone || '';
 		formError = null;
 		isModalOpen = true;
@@ -116,6 +120,7 @@
 				name: cleanName,
 				address: formAddress.trim(),
 				phone: formPhone.trim(),
+				timezone: formZone,
 				created_at: existing?.created_at || now,
 				updated_at: now
 			};
@@ -151,6 +156,7 @@
 				name: cleanName,
 				address: formAddress.trim(),
 				phone: formPhone.trim(),
+				timezone: formZone,
 				created_at: now,
 				updated_at: now
 			};
@@ -379,6 +385,13 @@
 				</div>
 
 				<div>
+					<label for="branch-zone" class="block font-semibold text-gray-700 mb-1">Zona waktu nota</label>
+					<select id="branch-zone" bind:value={formZone} class="w-full rounded-lg border p-2 mb-3">
+						<option value="">Ikuti perangkat kasir</option>
+						{#each Object.entries(branchZones) as [zone, label]}
+							<option value={zone}>{label}</option>
+						{/each}
+					</select>
 					<label for="formPhone" class="block font-semibold text-gray-700 mb-1">Telepon (Opsional)</label>
 					<input
 						id="formPhone"

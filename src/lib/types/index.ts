@@ -1,6 +1,7 @@
 export type Role = 'admin' | 'cashier';
 
 export interface Branch {
+	timezone?: string | null;
 	id: string;
 	code: string;
 	name: string;

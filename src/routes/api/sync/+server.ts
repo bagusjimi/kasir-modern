@@ -1,3 +1,9 @@
+import { saleBatch } from '#lib/server/sync/sale.js';
+import { movementBatch } from '#lib/server/sync/movement.js';
+import { shiftBatch } from '#lib/server/sync/shift.js';
+import { purchaseBatch } from '#lib/server/sync/purchase.js';
+import { countBatch } from '#lib/server/sync/count.js';
+import { transferBatch } from '#lib/server/sync/transfer.js';
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getD1, ensureD1Seeded } from '#lib/server/db.js';
@@ -58,67 +64,7 @@ export const POST: RequestHandler = async ({ request, platform, cookies }) => {
 			flush('expense:' + exp.id);
 		}
 
-		// 1. Setiap transaksi dan seluruh detailnya masuk satu batch atomik D1.
-		for (const tx of transactions) {
-			statements.push(
-				d1.prepare(`
-					INSERT INTO transactions (id, invoice_no, branch_id, branch_name, cashier_id, cashier_name, customer_name, subtotal, discount, tax, total, payment_method, amount_paid, change, status, created_at, updated_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(id) DO UPDATE SET
-						status = excluded.status,
-						updated_at = excluded.updated_at
-				`).bind(
-					tx.id, tx.invoice_no, tx.branch_id, tx.branch_name, tx.cashier_id,
-					tx.cashier_name, tx.customer_name || '', tx.subtotal, tx.discount || 0,
-					tx.tax || 0, tx.total, tx.payment_method, tx.amount_paid, tx.change || 0,
-					tx.status || 'completed', tx.created_at || now, tx.updated_at || now
-				)
-			);
-
-			if (tx.items && tx.items.length > 0) {
-				for (const item of tx.items) {
-					// Cek detail di dalam batch sebelum INSERT agar retry tidak mengurangi
-					// stok lagi. Mutasi bisa sudah dikirim terpisah oleh perangkat.
-					if (item.product_id) {
-						statements.push(
-							d1.prepare(`
-								UPDATE products
-								SET stock = stock - ?, version = version + 1, updated_at = ?
-								WHERE id = ? AND NOT EXISTS (SELECT 1 FROM transaction_items WHERE id = ?)
-							`).bind(item.quantity, now, item.product_id, item.id)
-						);
-
-						// Catat ledger stok keluar (audit)
-						statements.push(
-							d1.prepare(`
-								INSERT INTO stock_movements (id, branch_id, product_id, quantity, type, reference_id, user_id, user_name, created_at, reason)
-								VALUES (?, ?, ?, ?, 'sale', ?, ?, ?, ?,
-									CASE WHEN (SELECT stock FROM products WHERE id = ?) < 0
-										THEN 'Konflik stok offline: perlu rekonsiliasi' END)
-								ON CONFLICT(id) DO UPDATE SET reason = excluded.reason
-								WHERE excluded.reason IS NOT NULL
-									AND NOT EXISTS (SELECT 1 FROM transaction_items WHERE id = ?)
-							`).bind(
-								`mv-sale-${item.id}`, tx.branch_id, item.product_id, -item.quantity,
-								tx.id, tx.cashier_id, tx.cashier_name, tx.created_at || now, item.product_id, item.id
-							)
-						);
-					}
-
-					statements.push(
-						d1.prepare(`
-							INSERT INTO transaction_items (id, transaction_id, product_id, product_name, price, cost_price, quantity, subtotal, notes)
-							VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-							ON CONFLICT(id) DO NOTHING
-						`).bind(
-							item.id, tx.id, item.product_id, item.product_name,
-							item.price, item.cost_price || 0, item.quantity, item.subtotal, item.notes || ''
-						)
-					);
-				}
-			}
-			flush('tx:' + tx.id);
-		}
+		for (const tx of transactions) groups.push(saleBatch(d1, tx, now));
 
 		// 2. Sinkronisasi Antrean Umum (Produk & User perubahan offline)
 		// Deteksi dulu versi produk yang tersimpan agar push yang kalah (versi
@@ -189,9 +135,10 @@ export const POST: RequestHandler = async ({ request, platform, cookies }) => {
 						);
 						statements.push(
 							d1.prepare(`
-								INSERT INTO branches (id, code, name, address, phone, created_at, updated_at)
-								VALUES (?, ?, ?, ?, ?, ?, ?)
+								INSERT INTO branches (id, code, name, address, phone, created_at, updated_at, timezone)
+								VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 								ON CONFLICT(id) DO UPDATE SET
+									timezone = COALESCE(excluded.timezone, branches.timezone),
 									code = excluded.code,
 									name = excluded.name,
 									address = excluded.address,
@@ -199,7 +146,7 @@ export const POST: RequestHandler = async ({ request, platform, cookies }) => {
 									updated_at = excluded.updated_at
 							`).bind(
 								br.id, br.code, br.name, br.address || '', br.phone || '',
-								br.created_at || now, now
+								br.created_at || now, now, br.timezone ?? null
 							)
 						);
 					} else if (q.action === 'delete') {
@@ -439,158 +386,11 @@ export const POST: RequestHandler = async ({ request, platform, cookies }) => {
 			}
 			flush('queue:' + q.id);
 		}
-
-		// 3. Sinkronisasi Ledger Stok (Stock Movements)
-		for (const mv of stock_movements) {
-			statements.push(
-				d1.prepare(`
-					INSERT INTO stock_movements (id, branch_id, product_id, quantity, type, reference_id, reason, user_id, user_name, created_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(id) DO NOTHING
-				`).bind(
-					mv.id, mv.branch_id, mv.product_id, mv.quantity, mv.type,
-					mv.reference_id || '', mv.reason || '', mv.user_id, mv.user_name,
-					mv.created_at || now
-				)
-			);
-			flush('mv:' + mv.id);
-		}
-
-		// 4. Sinkronisasi Shift Kasir (buka/tutup shift)
-		// Shift membawa dua identitas: device_* (terminal/toko) dan cashier_* (operator).
-		for (const sh of shifts) {
-			statements.push(
-				d1.prepare(`
-					INSERT INTO shifts (id, branch_id, branch_name, device_id, device_name, cashier_id, cashier_name, opening_cash, opened_at, closed_at, closing_cash, expected_cash, cash_difference, total_sales, cash_sales, non_cash_sales, total_transactions, voided_count, refunded_count, status, note, updated_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(id) DO UPDATE SET
-						closed_at = excluded.closed_at,
-						closing_cash = excluded.closing_cash,
-						expected_cash = excluded.expected_cash,
-						cash_difference = excluded.cash_difference,
-						total_sales = excluded.total_sales,
-						cash_sales = excluded.cash_sales,
-						non_cash_sales = excluded.non_cash_sales,
-						total_transactions = excluded.total_transactions,
-						voided_count = excluded.voided_count,
-						refunded_count = excluded.refunded_count,
-						status = excluded.status,
-						note = excluded.note,
-						updated_at = excluded.updated_at
-				`).bind(
-					sh.id, sh.branch_id, sh.branch_name || '', sh.device_id || null, sh.device_name || null,
-					sh.cashier_id, sh.cashier_name,
-					Number(sh.opening_cash) || 0, sh.opened_at, sh.closed_at || null,
-					sh.closing_cash ?? null, sh.expected_cash ?? null, sh.cash_difference ?? null,
-					sh.total_sales ?? null, sh.cash_sales ?? null, sh.non_cash_sales ?? null,
-					sh.total_transactions ?? null, sh.voided_count ?? null, sh.refunded_count ?? null,
-					sh.status || 'open', sh.note || '', now
-				)
-			);
-			flush('shift:' + sh.id);
-		}
-
-		// 5. Sinkronisasi Pembelian Stok dari Supplier
-		for (const po of purchases) {
-			statements.push(
-				d1.prepare(`
-					INSERT INTO purchases (id, branch_id, branch_name, supplier_name, supplier_phone, total, note, user_id, user_name, created_at, updated_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(id) DO NOTHING
-				`).bind(
-					po.id, po.branch_id, po.branch_name || '', po.supplier_name,
-					po.supplier_phone || '', Number(po.total) || 0, po.note || '',
-					po.user_id, po.user_name, po.created_at || now, now
-				)
-			);
-			for (const it of po.items || []) {
-				statements.push(
-					d1.prepare(`
-						INSERT INTO purchase_items (id, purchase_id, product_id, product_name, quantity, cost_price, subtotal)
-						VALUES (?, ?, ?, ?, ?, ?, ?)
-						ON CONFLICT(id) DO NOTHING
-					`).bind(
-						it.id, po.id, it.product_id, it.product_name,
-						it.quantity, it.cost_price, it.subtotal
-					)
-				);
-			}
-			flush('po:' + po.id);
-		}
-
-		// 6. Sinkronisasi Stok Opname
-		for (const sc of stock_counts) {
-			statements.push(
-				d1.prepare(`
-					INSERT INTO stock_counts (id, branch_id, branch_name, note, user_id, user_name, total_difference_qty, created_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(id) DO NOTHING
-				`).bind(
-					sc.id, sc.branch_id, sc.branch_name || '', sc.note || '',
-					sc.user_id, sc.user_name, Number(sc.total_difference_qty) || 0,
-					sc.created_at || now
-				)
-			);
-			for (const it of sc.items || []) {
-				statements.push(
-					d1.prepare(`
-						INSERT INTO stock_count_items (id, stock_count_id, product_id, product_name, system_qty, counted_qty, difference)
-						VALUES (?, ?, ?, ?, ?, ?, ?)
-						ON CONFLICT(id) DO NOTHING
-					`).bind(
-						it.id, sc.id, it.product_id, it.product_name,
-						it.system_qty, it.counted_qty, it.difference
-					)
-				);
-			}
-			flush('sc:' + sc.id);
-		}
-
-		// 6b. Sinkronisasi Transfer Stok Antar Cabang
-		for (const trf of stock_transfers) {
-			statements.push(
-				d1.prepare(`
-					INSERT INTO stock_transfers (id, transfer_no, from_branch_id, from_branch_name, to_branch_id, to_branch_name, status, notes, user_id, user_name, received_by, received_by_name, received_at, created_at, updated_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(id) DO UPDATE SET
-						status = excluded.status,
-						notes = excluded.notes,
-						received_by = excluded.received_by,
-						received_by_name = excluded.received_by_name,
-						received_at = excluded.received_at,
-						updated_at = excluded.updated_at
-				`).bind(
-					trf.id, trf.transfer_no, trf.from_branch_id, trf.from_branch_name || '',
-					trf.to_branch_id, trf.to_branch_name || '', trf.status || 'dikirim',
-					trf.notes || '', trf.user_id, trf.user_name,
-					trf.received_by || null, trf.received_by_name || null, trf.received_at || null,
-					trf.created_at || now, trf.updated_at || now
-				)
-			);
-			for (const it of trf.items || []) {
-				statements.push(
-					d1.prepare(`
-						INSERT INTO stock_transfer_items (id, transfer_id, product_id, product_name, sku, quantity, quantity_received, created_at, price, cost_price, category, unit, min_stock)
-						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-						ON CONFLICT(id) DO UPDATE SET
-							quantity = excluded.quantity,
-							quantity_received = excluded.quantity_received,
-							price = excluded.price,
-							cost_price = excluded.cost_price,
-							category = excluded.category,
-							unit = excluded.unit,
-							min_stock = excluded.min_stock
-						`).bind(
-						it.id, trf.id, it.product_id, it.product_name,
-						it.sku || '', Number(it.quantity) || 0,
-						Number(it.quantity_received) || 0, it.created_at || trf.created_at || now,
-						Number(it.price) || 0, Number(it.cost_price) || 0,
-						it.category || '', it.unit || '', Number(it.min_stock) || 0
-					)
-				);
-			}
-			flush('trf:' + trf.id);
-		}
+		for (const mv of stock_movements) groups.push(movementBatch(d1, mv, now));
+		for (const sh of shifts) groups.push(shiftBatch(d1, sh, now));
+		for (const po of purchases) groups.push(purchaseBatch(d1, po, now));
+		for (const sc of stock_counts) groups.push(countBatch(d1, sc, now));
+		for (const trf of stock_transfers) groups.push(transferBatch(d1, trf, now));
 
 		// 7. Sinkronisasi Activity Logs
 		for (const log of activity_logs) {

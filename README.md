@@ -238,3 +238,9 @@ Proyek ini telah dikonfigurasi menggunakan `@sveltejs/adapter-cloudflare` yang s
 3. Di tab **Settings > Functions > D1 database bindings**:
    - Tambahkan binding dengan nama variabel **`DB`**, pilih database D1 `kasir_modern_db`.
 4. Jalankan deployment. Cloudflare Pages akan otomatis mendeteksi Pages Functions dan mendeploy aplikasi kasir PWA Anda secara global.
+
+### Zona waktu nota
+Di menu cabang, admin dapat memilih WIB, WITA, WIT, atau mengikuti jam perangkat kasir (bawaan untuk cabang lama). Setelah sinkronisasi, nomor nota baru mengikuti zona tersebut termasuk saat offline. Waktu transaksi tetap disimpan dalam UTC. Kolom opsional `branches.timezone` ditambahkan otomatis saat server memeriksa skema D1.
+
+### Pengujian kasir
+Gunakan Node.js 24 dan jalankan `npm ci`. Jalankan `npm test` untuk menguji nomor nota dan sinkronisasi penjualan dengan SQLite lokal. Untuk menguji pembayaran tunai offline di browser, jalankan `npx playwright install chromium` lalu `npm run test:e2e`. Jika Chromium sudah terpasang, gunakan `CHROMIUM_PATH=/usr/bin/chromium npm run test:e2e`. Playwright menjalankan server pengembangan sendiri di port 5188 dan menggunakan IndexedDB pada profil sementara.

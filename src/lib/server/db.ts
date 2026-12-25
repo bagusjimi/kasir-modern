@@ -40,6 +40,7 @@ export async function ensureD1Seeded(d1: D1Database): Promise<void> {
 	// ada (bentuk apa pun) sehingga aman dijalankan dalam satu batch atomik.
 	const tableStatements = [
 		`CREATE TABLE IF NOT EXISTS branches (
+			timezone TEXT,
 			id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
 			address TEXT, phone TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 		)`,
@@ -188,7 +189,7 @@ export async function ensureD1Seeded(d1: D1Database): Promise<void> {
 	// migrasi hanya menjalankan ALTER yang benar-benar dibutuhkan dan
 	// pemulihan tabel warisan tidak perlu PRAGMA tambahan.
 	const tableInfo = new Map<string, any[]>();
-	for (const t of ['categories', 'products', 'stock_transfer_items', 'stock_transfers', 'sessions', 'shifts']) {
+	for (const t of ['branches', 'categories', 'products', 'stock_transfer_items', 'stock_transfers', 'sessions', 'shifts']) {
 		try {
 			const info = await d1.prepare(`PRAGMA table_info(${t})`).all();
 			tableInfo.set(t, (info.results || []) as any[]);
@@ -199,6 +200,9 @@ export async function ensureD1Seeded(d1: D1Database): Promise<void> {
 	const hasColumn = (t: string, col: string) => tableInfo.get(t)?.some(c => String(c.name) === col) ?? false;
 
 	const alterStatements: string[] = [];
+	if (!hasColumn('branches', 'timezone')) {
+		alterStatements.push('ALTER TABLE branches ADD COLUMN timezone TEXT');
+	}
 	if (!hasColumn('categories', 'updated_at')) {
 		alterStatements.push('ALTER TABLE categories ADD COLUMN updated_at TEXT');
 	}

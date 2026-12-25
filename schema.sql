@@ -1,6 +1,7 @@
 -- Skema Database Cloudflare D1 untuk Kasir Modern (Multi-Cabang)
 
 CREATE TABLE IF NOT EXISTS branches (
+    timezone TEXT,
     id TEXT PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
