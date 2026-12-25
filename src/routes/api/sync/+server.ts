@@ -58,19 +58,7 @@ export const POST: RequestHandler = async ({ request, platform, cookies }) => {
 			flush('expense:' + exp.id);
 		}
 
-		// 1. Sinkronisasi Transaksi (stok hanya dikurangi untuk transaksi yang benar-benar baru)
-		const existingTxIds = new Set<string>();
-		if (transactions.length > 0) {
-			const txIdPlaceholders = transactions.map(() => '?').join(',');
-			const existingRes = await d1
-				.prepare(`SELECT id FROM transactions WHERE id IN (${txIdPlaceholders})`)
-				.bind(...transactions.map((t: any) => t.id))
-				.all();
-			for (const row of existingRes.results || []) {
-				existingTxIds.add((row as any).id);
-			}
-		}
-
+		// 1. Setiap transaksi dan seluruh detailnya masuk satu batch atomik D1.
 		for (const tx of transactions) {
 			statements.push(
 				d1.prepare(`
@@ -89,6 +77,34 @@ export const POST: RequestHandler = async ({ request, platform, cookies }) => {
 
 			if (tx.items && tx.items.length > 0) {
 				for (const item of tx.items) {
+					// Cek detail di dalam batch sebelum INSERT agar retry tidak mengurangi
+					// stok lagi. Mutasi bisa sudah dikirim terpisah oleh perangkat.
+					if (item.product_id) {
+						statements.push(
+							d1.prepare(`
+								UPDATE products
+								SET stock = stock - ?, version = version + 1, updated_at = ?
+								WHERE id = ? AND NOT EXISTS (SELECT 1 FROM transaction_items WHERE id = ?)
+							`).bind(item.quantity, now, item.product_id, item.id)
+						);
+
+						// Catat ledger stok keluar (audit)
+						statements.push(
+							d1.prepare(`
+								INSERT INTO stock_movements (id, branch_id, product_id, quantity, type, reference_id, user_id, user_name, created_at, reason)
+								VALUES (?, ?, ?, ?, 'sale', ?, ?, ?, ?,
+									CASE WHEN (SELECT stock FROM products WHERE id = ?) < 0
+										THEN 'Konflik stok offline: perlu rekonsiliasi' END)
+								ON CONFLICT(id) DO UPDATE SET reason = excluded.reason
+								WHERE excluded.reason IS NOT NULL
+									AND NOT EXISTS (SELECT 1 FROM transaction_items WHERE id = ?)
+							`).bind(
+								`mv-sale-${item.id}`, tx.branch_id, item.product_id, -item.quantity,
+								tx.id, tx.cashier_id, tx.cashier_name, tx.created_at || now, item.product_id, item.id
+							)
+						);
+					}
+
 					statements.push(
 						d1.prepare(`
 							INSERT INTO transaction_items (id, transaction_id, product_id, product_name, price, cost_price, quantity, subtotal, notes)
@@ -99,31 +115,6 @@ export const POST: RequestHandler = async ({ request, platform, cookies }) => {
 							item.price, item.cost_price || 0, item.quantity, item.subtotal, item.notes || ''
 						)
 					);
-
-					// Kurangi stok di D1 hanya jika transaksi benar-benar baru (idempoten)
-					if (item.product_id && !existingTxIds.has(tx.id)) {
-						statements.push(
-							d1.prepare(`
-								UPDATE products
-								SET stock = MAX(0, stock - ?),
-								    version = version + 1,
-								    updated_at = ?
-								WHERE id = ?
-							`).bind(item.quantity, now, item.product_id)
-						);
-
-						// Catat ledger stok keluar (audit)
-						statements.push(
-							d1.prepare(`
-								INSERT INTO stock_movements (id, branch_id, product_id, quantity, type, reference_id, user_id, user_name, created_at)
-								VALUES (?, ?, ?, ?, 'sale', ?, ?, ?, ?)
-								ON CONFLICT(id) DO NOTHING
-							`).bind(
-								`mv-sale-${item.id}`, tx.branch_id, item.product_id, -item.quantity,
-								tx.id, tx.cashier_id, tx.cashier_name, tx.created_at || now
-							)
-						);
-					}
 				}
 			}
 			flush('tx:' + tx.id);
