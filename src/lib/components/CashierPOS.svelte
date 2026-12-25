@@ -247,7 +247,10 @@
 		isPaymentModalOpen = true;
 	}
 
+	let processing = $state(false);
+
 	async function processTransaction() {
+		if (processing || !isPaymentModalOpen || !cartStore.items.length) return;
 		paymentError = null;
 
 		if (paymentMethod === 'cash' && amountPaid < totalAmount) {
@@ -272,8 +275,8 @@
 
 		const txId = 'tx-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7);
 
-		const items: TransactionItem[] = cartStore.items.map(item => ({
-			id: 'txi-' + Math.random().toString(36).substring(2, 9),
+		const items: TransactionItem[] = cartStore.items.map((item, index) => ({
+			id: `txi-${txId}-${index}`,
 			transaction_id: txId,
 			product_id: item.product.id,
 			product_name: item.product.name,
@@ -306,70 +309,80 @@
 			synced: false
 		};
 
-		// 1. Simpan Transaksi & Detail ke IndexedDB
-		await db.transactions.add(transaction);
-		await db.transaction_items.bulkAdd(items);
+		processing = true;
+		try {
+			await db.transaction('rw', [
+				db.transactions, db.transaction_items, db.products, db.stock_movements, db.activity_logs
+			], async () => {
+				// 1. Simpan Transaksi & Detail ke IndexedDB
+				await db.transactions.add(transaction);
+				await db.transaction_items.bulkAdd(items);
 
-		// 2. Kurangi stok produk secara lokal + catat ledger stok (audit)
-		for (const item of items) {
-			const prod = await db.products.get(item.product_id);
-			if (prod) {
-				const newStock = Math.max(0, prod.stock - item.quantity);
-				await db.products.update(prod.id, {
-					stock: newStock,
-					updated_at: now.toISOString()
+				// 2. Kurangi stok produk secara lokal + catat ledger stok (audit)
+				for (const item of items) {
+					const prod = await db.products.get(item.product_id);
+					if (!prod || !Number.isFinite(prod.stock) || !Number.isFinite(item.quantity) ||
+						item.quantity <= 0 || prod.stock < item.quantity) {
+						paymentError = `Stok ${item.product_name} tidak mencukupi (tersedia ${prod?.stock ?? 0}). Periksa keranjang.`;
+						throw new Error(paymentError);
+					}
+					const newStock = prod.stock - item.quantity;
+					await db.products.update(prod.id, {
+						stock: newStock,
+						updated_at: now.toISOString()
+					});
+
+					await db.stock_movements.put({
+						id: `mv-sale-${item.id}`,
+						branch_id: transaction.branch_id,
+						product_id: item.product_id,
+						quantity: -item.quantity,
+						type: 'sale',
+						reference_id: txId,
+						user_id: transaction.cashier_id,
+						user_name: transaction.cashier_name,
+						created_at: now.toISOString(),
+						synced: false
+					});
+				}
+
+				// 3. Tambahkan ke Log Aktivitas
+				await db.activity_logs.add({
+					id: 'act-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7),
+					branch_id: transaction.branch_id,
+					branch_name: transaction.branch_name,
+					user_id: transaction.cashier_id,
+					user_name: transaction.cashier_name,
+					role: 'cashier',
+					action: 'create_transaction',
+					details: `Transaksi ${invoiceNo} berhasil (${items.length} item, total ${formatRupiah(transaction.total)}).`,
+					timestamp: now.toISOString(),
+					synced: false
 				});
-			}
 
-			await db.stock_movements.put({
-				id: `mv-sale-${item.id}`,
-				branch_id: transaction.branch_id,
-				product_id: item.product_id,
-				quantity: -item.quantity,
-				type: 'sale',
-				reference_id: txId,
-				user_id: transaction.cashier_id,
-				user_name: transaction.cashier_name,
-				created_at: now.toISOString(),
-				synced: false
+				// Jejak audit diskon: tercatat terpisah agar bisa dievaluasi admin pusat
+				if (transaction.discount > 0) {
+					await db.activity_logs.add({
+						id: 'act-' + Date.now() + '-d' + Math.random().toString(36).substring(2, 7),
+						branch_id: transaction.branch_id,
+						branch_name: transaction.branch_name,
+						user_id: transaction.cashier_id,
+						user_name: transaction.cashier_name,
+						role: 'cashier',
+						action: 'discount_applied',
+						details: `Diskon ${formatRupiah(transaction.discount)} diberikan pada transaksi ${invoiceNo} (subtotal ${formatRupiah(transaction.subtotal)}).`,
+						timestamp: now.toISOString(),
+						synced: false
+					});
+				}
 			});
+		} catch (error) {
+			console.error('Pembayaran dibatalkan', error);
+			paymentError ??= 'Transaksi gagal disimpan. Keranjang tetap tersedia.';
+			return;
+		} finally {
+			processing = false;
 		}
-
-		// 3. Tambahkan ke Log Aktivitas
-		await db.activity_logs.add({
-			id: 'act-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7),
-			branch_id: transaction.branch_id,
-			branch_name: transaction.branch_name,
-			user_id: transaction.cashier_id,
-			user_name: transaction.cashier_name,
-			role: 'cashier',
-			action: 'create_transaction',
-			details: `Transaksi ${invoiceNo} berhasil (${items.length} item, total ${formatRupiah(totalAmount)}).`,
-			timestamp: now.toISOString(),
-			synced: false
-		});
-
-		// Jejak audit diskon: tercatat terpisah agar bisa dievaluasi admin pusat
-		if (cartStore.discount > 0) {
-			await db.activity_logs.add({
-				id: 'act-' + Date.now() + '-d' + Math.random().toString(36).substring(2, 7),
-				branch_id: transaction.branch_id,
-				branch_name: transaction.branch_name,
-				user_id: transaction.cashier_id,
-				user_name: transaction.cashier_name,
-				role: 'cashier',
-				action: 'discount_applied',
-				details: `Diskon ${formatRupiah(cartStore.discount)} diberikan pada transaksi ${invoiceNo} (subtotal ${formatRupiah(subtotal)}).`,
-				timestamp: now.toISOString(),
-				synced: false
-			});
-		}
-
-		// 4. Update antrean sinkronisasi
-		await syncEngine.updatePendingCount();
-
-		// Refresh data produk lokal
-		await loadProductsAndCategories();
 
 		// Reset keranjang & tutup modal bayar
 		cartStore.clear();
@@ -378,6 +391,9 @@
 
 		// Buka modal cetak struk
 		completedTransaction = transaction;
+
+		void Promise.all([syncEngine.updatePendingCount(), loadProductsAndCategories()])
+			.catch(error => console.error('Gagal memperbarui tampilan kasir', error));
 
 		// Jalankan auto-sync background jika online
 		if (syncEngine.isOnline) {
@@ -629,7 +645,7 @@
 
 <!-- Modal Pembayaran -->
 {#if isPaymentModalOpen}
-	<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+	<div inert={processing} class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
 		<div class="relative w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl">
 			<div class="flex items-center justify-between border-b border-gray-100 pb-3 mb-4">
 				<h3 class="text-lg font-bold text-gray-900">Pembayaran Transaksi</h3>
@@ -787,11 +803,12 @@
 					Batal
 				</button>
 				<button
+					disabled={processing}
 					onclick={processTransaction}
 					class="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-md shadow-emerald-600/30 transition cursor-pointer"
 				>
 					<CheckCircle class="h-4 w-4" />
-					<span>Konfirmasi Pembayaran</span>
+					<span>{processing ? 'Menyimpan…' : 'Konfirmasi Pembayaran'}</span>
 				</button>
 			</div>
 		</div>
